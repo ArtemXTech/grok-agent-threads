@@ -434,6 +434,13 @@ async def message_chat(chat: str, text: str, show_in_app: bool = False) -> str:
 BOOT = "This chat was just started from {caller} by the grok-agent-threads connector. Reply with one word: ready. The request follows in the next message."
 
 
+def _import_when_done(sid, keep_focus):
+    """After a background run, add the chat to the sidebar so the app loads the finished transcript."""
+    t = asyncio.create_task(asyncio.to_thread(claude_app.import_to_sidebar, sid, keep_focus))
+    RUNNING.add(t)
+    t.add_done_callback(RUNNING.discard)
+
+
 @mcp.tool()
 async def start_chat(title: str, text: str, folder: str = "~", show_in_app: bool = False) -> str:
     """Start a new Claude Code chat in a folder on this Mac (default the home folder), name it, add it to the Claude
@@ -463,9 +470,11 @@ async def start_chat(title: str, text: str, folder: str = "~", show_in_app: bool
         return f"could not start {title!r}"
     sdk.rename_session(sid, title, directory=cwd)
     _sdk_cache["at"] = 0
-    # 2. Put it in the sidebar.
+    # 2. Put it in the sidebar. The app keeps the chat as it was when imported, so a background run that writes after the
+    #    import is not in what the app loads, and the owner's next typed message starts from a stale copy. So when the
+    #    relay is not open (the work will run in the background), the import waits until that work is finished.
     local = None
-    if claude_app.available():
+    if claude_app.available() and relay_chat():
         local = await asyncio.to_thread(claude_app.import_to_sidebar, sid, not show_in_app)
     link = f"claude://claude.ai/epitaxy/{local}" if local else f"session id {sid}"
     # 3. Hand it the request. Through the relay the app runs it, so the work is live on screen; else in the background.
@@ -476,8 +485,12 @@ async def start_chat(title: str, text: str, folder: str = "~", show_in_app: bool
     if note is None:
         c = claude_app.Chat(local_id=local or "", session_id=sid, title=title, cwd=cwd, archived=False, last_activity=0,
                             created=0, permission_mode=config.NEW_CHAT_MODE)
-        background(c, config.header() + text)
-        note = "It is working on the request in the background." + hidden_note()
+        task = background(c, config.header() + text)
+        if claude_app.available() and not local:
+            task.add_done_callback(lambda t: _import_when_done(sid, not show_in_app))
+            note = "It is working on the request in the background and joins the app sidebar when it is done." + hidden_note()
+        else:
+            note = "It is working on the request in the background." + hidden_note()
     out = f"started {title!r} in {cwd}: {link}. {note} Watch it live: {watch.url(sid)}"
     audit("start_chat", args, out)
     return out[:6000]
